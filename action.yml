@@ -1,0 +1,193 @@
+name: Record Orvo Deployment
+description: Record a deployment in Orvo with automatic commit, author, and GitHub avatar metadata.
+branding:
+  icon: upload-cloud
+  color: blue
+
+inputs:
+  ingestion-key:
+    description: Orvo ingestion key for the target app.
+    required: true
+  service:
+    description: Service name matching your telemetry (e.g., checkout-api).
+    required: true
+  environment:
+    description: Deployment environment (e.g., production, staging).
+    required: true
+  version:
+    description: Release version or build identifier (e.g., v2.14.3).
+    required: true
+  status:
+    description: Deployment status (in_progress, success, failed, rolled_back).
+    required: false
+    default: success
+  ingest-url:
+    description: Base URL of your Orvo ingest endpoint.
+    required: false
+    default: https://ingest.orvo.sh
+  commit-sha:
+    description: Git commit SHA. Defaults to GITHUB_SHA.
+    required: false
+    default: ''
+  commit-message:
+    description: Commit message. Defaults to the HEAD commit subject when git history is available.
+    required: false
+    default: ''
+  repository-url:
+    description: Repository URL. Defaults to the current GitHub repository URL.
+    required: false
+    default: ''
+  author:
+    description: Deployer or commit author name. Defaults to git commit author or GITHUB_ACTOR.
+    required: false
+    default: ''
+  author-avatar-url:
+    description: Author avatar image URL (https). Defaults to the GitHub event sender avatar.
+    required: false
+    default: ''
+  idempotency-key:
+    description: Idempotency key for safe retries and status updates. Defaults to gha-<run_id>-<job>-<service>.
+    required: false
+    default: ''
+  deployed-at:
+    description: RFC3339 timestamp for the deployment. Defaults to the server receipt time.
+    required: false
+    default: ''
+
+outputs:
+  deployment-id:
+    description: The ID of the recorded deployment in Orvo.
+    value: ${{ steps.record.outputs.deployment-id }}
+  created:
+    description: Whether a new deployment record was created (true) or an existing record was updated (false).
+    value: ${{ steps.record.outputs.created }}
+
+runs:
+  using: composite
+  steps:
+    - name: Record deployment in Orvo
+      id: record
+      shell: bash
+      env:
+        ORVO_INGESTION_KEY: ${{ inputs.ingestion-key }}
+        ORVO_INGEST_URL: ${{ inputs.ingest-url }}
+        ORVO_SERVICE: ${{ inputs.service }}
+        ORVO_ENVIRONMENT: ${{ inputs.environment }}
+        ORVO_VERSION: ${{ inputs.version }}
+        ORVO_STATUS: ${{ inputs.status }}
+        ORVO_COMMIT_SHA: ${{ inputs.commit-sha }}
+        ORVO_COMMIT_MESSAGE: ${{ inputs.commit-message }}
+        ORVO_REPOSITORY_URL: ${{ inputs.repository-url }}
+        ORVO_AUTHOR: ${{ inputs.author }}
+        ORVO_AUTHOR_AVATAR_URL: ${{ inputs.author-avatar-url }}
+        ORVO_IDEMPOTENCY_KEY: ${{ inputs.idempotency-key }}
+        ORVO_DEPLOYED_AT: ${{ inputs.deployed-at }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "${ORVO_INGESTION_KEY}" ]; then
+          echo "::error::ingestion-key is required."
+          exit 1
+        fi
+
+        INGEST_URL="${ORVO_INGEST_URL%/}"
+        if [ -z "${INGEST_URL}" ]; then
+          INGEST_URL="https://ingest.orvo.sh"
+        fi
+
+        COMMIT_SHA="${ORVO_COMMIT_SHA}"
+        if [ -z "${COMMIT_SHA}" ] && [ -n "${GITHUB_SHA:-}" ]; then
+          COMMIT_SHA="${GITHUB_SHA}"
+        fi
+
+        COMMIT_MESSAGE="${ORVO_COMMIT_MESSAGE}"
+        if [ -z "${COMMIT_MESSAGE}" ] && command -v git >/dev/null 2>&1; then
+          COMMIT_MESSAGE="$(git log -1 --pretty=%s 2>/dev/null || true)"
+        fi
+        if [ "${#COMMIT_MESSAGE}" -gt 1000 ]; then
+          COMMIT_MESSAGE="${COMMIT_MESSAGE:0:1000}"
+        fi
+
+        REPOSITORY_URL="${ORVO_REPOSITORY_URL}"
+        if [ -z "${REPOSITORY_URL}" ] && [ -n "${GITHUB_SERVER_URL:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
+          REPOSITORY_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+        fi
+
+        AUTHOR="${ORVO_AUTHOR}"
+        if [ -z "${AUTHOR}" ] && command -v git >/dev/null 2>&1; then
+          AUTHOR="$(git log -1 --pretty=%an 2>/dev/null || true)"
+        fi
+        if [ -z "${AUTHOR}" ] && [ -n "${GITHUB_ACTOR:-}" ]; then
+          AUTHOR="${GITHUB_ACTOR}"
+        fi
+
+        AUTHOR_AVATAR_URL="${ORVO_AUTHOR_AVATAR_URL}"
+        if [ -z "${AUTHOR_AVATAR_URL}" ] && [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "${GITHUB_EVENT_PATH}" ]; then
+          AUTHOR_AVATAR_URL="$(jq -r '.sender.avatar_url // empty' "${GITHUB_EVENT_PATH}" 2>/dev/null || true)"
+        fi
+        if [ -z "${AUTHOR_AVATAR_URL}" ] && [ -n "${GITHUB_ACTOR:-}" ] && [[ "${GITHUB_SERVER_URL:-}" == https://* ]]; then
+          AUTHOR_AVATAR_URL="${GITHUB_SERVER_URL}/${GITHUB_ACTOR}.png?size=64"
+        fi
+
+        IDEMPOTENCY_KEY="${ORVO_IDEMPOTENCY_KEY}"
+        if [ -z "${IDEMPOTENCY_KEY}" ] && [ -n "${GITHUB_RUN_ID:-}" ] && [ -n "${GITHUB_JOB:-}" ]; then
+          IDEMPOTENCY_KEY="gha-${GITHUB_RUN_ID}-${GITHUB_JOB}-${ORVO_SERVICE}"
+        fi
+
+        PAYLOAD="$(jq -n \
+          --arg service "${ORVO_SERVICE}" \
+          --arg environment "${ORVO_ENVIRONMENT}" \
+          --arg version "${ORVO_VERSION}" \
+          --arg status "${ORVO_STATUS}" \
+          --arg commitSha "${COMMIT_SHA}" \
+          --arg commitMessage "${COMMIT_MESSAGE}" \
+          --arg repositoryUrl "${REPOSITORY_URL}" \
+          --arg author "${AUTHOR}" \
+          --arg authorAvatarUrl "${AUTHOR_AVATAR_URL}" \
+          --arg deployedAt "${ORVO_DEPLOYED_AT}" \
+          '{
+            service: $service,
+            environment: $environment,
+            version: $version,
+            status: $status
+          }
+          + (if $commitSha != "" then {commitSha: $commitSha} else {} end)
+          + (if $commitMessage != "" then {commitMessage: $commitMessage} else {} end)
+          + (if $repositoryUrl != "" then {repositoryUrl: $repositoryUrl} else {} end)
+          + (if $author != "" then {author: $author} else {} end)
+          + (if $authorAvatarUrl != "" then {authorAvatarUrl: $authorAvatarUrl} else {} end)
+          + (if $deployedAt != "" then {deployedAt: $deployedAt} else {} end)'
+        )"
+
+        RESPONSE_FILE="$(mktemp)"
+        trap 'rm -f "${RESPONSE_FILE}"' EXIT
+
+        CURL_ARGS=(
+          -sS
+          -o "${RESPONSE_FILE}"
+          -w "%{http_code}"
+          -X POST "${INGEST_URL}/v1/deployments"
+          -H "Authorization: Bearer ${ORVO_INGESTION_KEY}"
+          -H "Content-Type: application/json"
+        )
+        if [ -n "${IDEMPOTENCY_KEY}" ]; then
+          CURL_ARGS+=(-H "Idempotency-Key: ${IDEMPOTENCY_KEY}")
+        fi
+
+        HTTP_STATUS="$(printf '%s' "${PAYLOAD}" | curl "${CURL_ARGS[@]}" --data-binary @-)"
+        RESPONSE_BODY="$(cat "${RESPONSE_FILE}")"
+
+        if [ "${HTTP_STATUS}" -lt 200 ] || [ "${HTTP_STATUS}" -ge 300 ]; then
+          echo "::error::Orvo deployment ingest failed with HTTP ${HTTP_STATUS}: ${RESPONSE_BODY}"
+          exit 1
+        fi
+
+        DEPLOYMENT_ID="$(printf '%s' "${RESPONSE_BODY}" | jq -r '.id // empty')"
+        CREATED="$(printf '%s' "${RESPONSE_BODY}" | jq -r 'if .created == null then "" else (.created | tostring) end')"
+
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          {
+            echo "deployment-id=${DEPLOYMENT_ID}"
+            echo "created=${CREATED}"
+          } >> "${GITHUB_OUTPUT}"
+        fi
